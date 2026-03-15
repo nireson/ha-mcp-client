@@ -12,9 +12,16 @@ from .const import MCP_CLIENT_VERSION, MCP_PROTOCOL_VERSION
 
 _LOGGER = logging.getLogger(__name__)
 
+# HTTP status codes that indicate a stale/expired MCP session.
+_SESSION_EXPIRED_STATUSES = frozenset({404, 410})
+
 
 class MCPTransportError(Exception):
     """Error raised when the MCP transport encounters a protocol-level failure."""
+
+
+class MCPSessionExpiredError(MCPTransportError):
+    """Raised when the server indicates the MCP session is no longer valid."""
 
 
 class StreamableHTTPTransport:
@@ -37,6 +44,11 @@ class StreamableHTTPTransport:
         self._session: aiohttp.ClientSession | None = None
         self._session_id: str | None = None
         self._id_counter = itertools.count(1)
+
+    @property
+    def is_connected(self) -> bool:
+        """Return True if the transport has an active session."""
+        return self._session is not None and self._session_id is not None
 
     async def connect(self) -> None:
         """Connect to the gateway and initialize the MCP session."""
@@ -75,6 +87,17 @@ class StreamableHTTPTransport:
         self._session = None
         self._session_id = None
 
+    async def reconnect(self) -> None:
+        """Re-establish the MCP session without tearing down the HTTP session.
+
+        Resets the session ID and re-runs the MCP handshake so the server
+        issues a fresh session.  The underlying aiohttp session is reused.
+        """
+        _LOGGER.debug("Reconnecting MCP session to %s", self._url)
+        self._session_id = None
+        self._id_counter = itertools.count(1)
+        await self.connect()
+
     def _build_headers(self) -> dict[str, str]:
         """Build request headers."""
         headers = {
@@ -106,6 +129,10 @@ class StreamableHTTPTransport:
             headers=self._build_headers(),
             timeout=timeout,
         ) as response:
+            if response.status in _SESSION_EXPIRED_STATUSES:
+                raise MCPSessionExpiredError(
+                    f"MCP session expired (HTTP {response.status})"
+                )
             response.raise_for_status()
 
             if not expect_response:

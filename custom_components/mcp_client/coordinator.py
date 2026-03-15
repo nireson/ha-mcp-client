@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 from datetime import timedelta
 
+import aiohttp
+
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -20,7 +22,7 @@ from .const import (
     DEFAULT_TIMEOUT_EXECUTION,
     DOMAIN,
 )
-from .transport import StreamableHTTPTransport
+from .transport import MCPSessionExpiredError, StreamableHTTPTransport
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -63,6 +65,18 @@ class MCPGatewayCoordinator(DataUpdateCoordinator[None]):
         if self._transport:
             await self._transport.disconnect()
 
+    async def _async_reconnect(self) -> None:
+        """Attempt to re-establish the MCP session."""
+        if not self._transport:
+            raise UpdateFailed("Transport not initialized")
+        try:
+            await self._transport.reconnect()
+            _LOGGER.info("Reconnected to MCP gateway %s", self._gateway_url)
+        except Exception as err:
+            raise UpdateFailed(
+                f"Failed to reconnect to MCP gateway: {err}"
+            ) from err
+
     async def _async_update_data(self) -> None:
         """Fetch data from the gateway (refresh tools)."""
         if not self._transport:
@@ -70,6 +84,16 @@ class MCPGatewayCoordinator(DataUpdateCoordinator[None]):
         try:
             tools = await self._transport.list_tools()
             self._tools = self._filter_tools(tools)
+        except (MCPSessionExpiredError, aiohttp.ClientConnectionError) as err:
+            _LOGGER.warning("MCP session lost during refresh: %s — reconnecting", err)
+            await self._async_reconnect()
+            try:
+                tools = await self._transport.list_tools()
+                self._tools = self._filter_tools(tools)
+            except Exception as retry_err:
+                raise UpdateFailed(
+                    f"Failed to refresh tools after reconnect: {retry_err}"
+                ) from retry_err
         except Exception as err:
             raise UpdateFailed(f"Failed to update gateway data: {err}") from err
 
@@ -86,11 +110,27 @@ class MCPGatewayCoordinator(DataUpdateCoordinator[None]):
         return self._tools
 
     async def async_call_tool(self, tool_name: str, arguments: dict) -> dict:
-        """Call an MCP tool via the gateway."""
+        """Call an MCP tool via the gateway.
+
+        Automatically reconnects once if the session has expired, then retries.
+        """
         if not self._transport:
             raise HomeAssistantError("Transport not initialized")
         try:
             return await self._transport.call_tool(tool_name, arguments)
+        except (MCPSessionExpiredError, aiohttp.ClientConnectionError) as err:
+            _LOGGER.warning(
+                "MCP session lost calling %s: %s — reconnecting", tool_name, err
+            )
+            try:
+                await self._async_reconnect()
+                return await self._transport.call_tool(tool_name, arguments)
+            except HomeAssistantError:
+                raise
+            except Exception as retry_err:
+                raise HomeAssistantError(
+                    f"Error calling tool {tool_name} after reconnect: {retry_err}"
+                ) from retry_err
         except HomeAssistantError:
             raise
         except Exception as err:
