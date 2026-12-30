@@ -1,9 +1,0 @@
-{
-  "permissions": {
-    "allow": [
-      "Bash(brew upgrade:*)",
-      "Bash(brew info:*)",
-      "Bash(claude:*)"
-    ]
-  }
-}
